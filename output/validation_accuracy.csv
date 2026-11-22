@@ -1,0 +1,6 @@
+"model","RMSE","MAPE"
+"Seasonal naive (weekly, lag 7)",18403.12,21.11
+"Seasonal naive (annual, lag 364)",8157.94,6.99
+"M1 reg + ARIMA errors, trend",5588.42,6.17
+"M2 reg + ARIMA errors, no trend",4420.61,4.48
+"M3 M1 + weather climatology",5532.49,6.01
