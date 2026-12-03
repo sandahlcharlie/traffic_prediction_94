@@ -1,0 +1,103 @@
+---
+title: "Project"
+author: "Charles Sandahl"
+date: "2026-11-18"
+output: html_document
+---
+
+# Libraries
+```{r}
+library(lubridate)
+library(almanac)
+library(forecast)
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(TSstudio)
+```
+
+# Data
+```{r}
+trafficRawData = read.csv("data/raw/WB_Traffic_2022_2024.csv", stringsAsFactors = FALSE)
+trafficRawData$date = as.Date(trafficRawData$date)
+
+weatherRawData = read_excel("data/raw/weather_msp_2020_2024.xlsx")
+colnames(weatherRawData) = c("date","maxTemp","minTemp",
+                              "precipitation","snowfall","snowDepth")
+usHolidayCalendar = cal_us_federal()
+trafficFullData = trafficRawData
+
+trafficFullData$dayOfWeek = factor(
+  wday(trafficFullData$date),levels = 1:7,
+  labels = c("Sun","Mon","Tue","Wed","Thu","Fri","Sat"),ordered = FALSE)
+trafficFullData$monthOfYear = factor(
+  month(trafficFullData$date), levels = 1:12, ordered = FALSE)
+trafficFullData$isFederalHoliday = as.integer(
+  alma_in(trafficFullData$date, usHolidayCalendar))
+trafficFullData$isChristmasEve = as.integer(
+  month(trafficFullData$date) == 12 & day(trafficFullData$date) == 24)
+trafficFullData$isNewYearsEve = as.integer(
+  month(trafficFullData$date) == 12 & day(trafficFullData$date) == 31)
+trafficCleanData = trafficFullData %>%
+  filter(!is.na(traffic_volume))
+```
+# EDA
+```{r}
+
+```
+
+# Model
+```{r}
+trafficTrainDf = trafficCleanData %>% filter(date <= as.Date("2023-12-31"))
+trafficTestDf = trafficCleanData %>% filter(date >= as.Date("2024-01-01"))
+trafficTsTrain = ts(trafficTrainDf$traffic_volume, frequency = 7)
+trafficTsTest = ts(trafficTestDf$traffic_volume, frequency = 7, 
+                   start = end(trafficTsTrain) + c(0, 1))
+
+trafficTrainXreg = cbind(
+  model.matrix(~ dayOfWeek, trafficTrainDf)[, -1],
+  model.matrix(~ monthOfYear, trafficTrainDf)[, -1],
+  isFederalHoliday = trafficTrainDf$isFederalHoliday,
+  isChristmasEve = trafficTrainDf$isChristmasEve,
+  isNewYearsEve = trafficTrainDf$isNewYearsEve)
+trafficTestXreg = cbind(
+  model.matrix(~ dayOfWeek, trafficTestDf)[, -1],
+  model.matrix(~ monthOfYear, trafficTestDf)[, -1],
+  isFederalHoliday = trafficTestDf$isFederalHoliday,
+  isChristmasEve = trafficTestDf$isChristmasEve,
+  isNewYearsEve = trafficTestDf$isNewYearsEve)
+
+trafficPureArimaModel = auto.arima(
+  trafficTsTrain,seasonal = FALSE, stepwise = TRUE, approximation = FALSE)
+trafficPureArimaForecast = forecast(trafficPureArimaModel,h = nrow(trafficTestDf))
+pureArimaAccuracy = accuracy(trafficPureArimaForecast$mean, trafficTsTest)
+
+trafficSeasonalArimaModel = auto.arima(
+  trafficTsTrain, seasonal = TRUE, stepwise = TRUE, approximation = FALSE)
+trafficSeasonalArimaForecast = forecast(trafficSeasonalArimaModel, h = nrow(trafficTestDf))
+seasonalArimaAccuracy = accuracy(trafficSeasonalArimaForecast$mean, trafficTsTest)
+
+trafficIndependentErrorsModel = Arima(
+  trafficTsTrain, order = c(0, 0, 0), xreg  = trafficTrainXreg)
+trafficIndependentErrorsForecast = forecast(trafficIndependentErrorsModel, xreg = trafficTestXreg)
+independentErrorsAccuracy = accuracy(trafficIndependentErrorsForecast$mean,trafficTsTest)
+
+if (!exists("trafficArimaErrorsModel")) {
+  trafficArimaErrorsModel = auto.arima(
+    trafficTsTrain, xreg = trafficTrainXreg, seasonal = FALSE, stepwise = TRUE,
+    approximation = FALSE)
+}
+trafficArimaErrorsForecast = forecast(trafficArimaErrorsModel, xreg = trafficTestXreg)
+arimaErrorsAccuracy = accuracy(trafficArimaErrorsForecast$mean, trafficTsTest)
+
+
+
+comparisonTable = data.frame(
+  Model = c("Regression, Independent Errors","Regression, ARIMA Errors",
+            "Pure ARIMA","Seasonal ARIMA"),
+  RMSE = c(independentErrorsAccuracy[, "RMSE"],arimaErrorsAccuracy[, "RMSE"],
+           pureArimaAccuracy[, "RMSE"], seasonalArimaAccuracy[, "RMSE"]),
+  MAPE = c(independentErrorsAccuracy[, "MAPE"], arimaErrorsAccuracy[, "MAPE"],
+           pureArimaAccuracy[, "MAPE"], seasonalArimaAccuracy[, "MAPE"]))
+```
+
