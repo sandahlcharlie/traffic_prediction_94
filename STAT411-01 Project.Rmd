@@ -5,6 +5,15 @@ date: "2026-11-18"
 output: html_document
 ---
 
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 4)
+# Cached chunks (K search, backtest) are quite slow. Tie the cache to the whole file
+# so any edit upstream (functions, predictors) forces a rerun instead of
+# silently reusing old results.
+knitr::opts_chunk$set(cache.extra = tools::md5sum(knitr::current_input()))
+```
+
 # Libraries
 ```{r}
 library(lubridate)
@@ -13,91 +22,577 @@ library(forecast)
 library(readxl)
 library(dplyr)
 library(ggplot2)
-library(TSstudio)
 ```
 
 # Data
+
+## Traffic
 ```{r}
 trafficRawData = read.csv("data/raw/WB_Traffic_2022_2024.csv", stringsAsFactors = FALSE)
 trafficRawData$date = as.Date(trafficRawData$date)
 
-weatherRawData = read_excel("data/raw/weather_msp_2020_2024.xlsx")
+# Complete daily sequence? Expect 1096 rows, every gap = 1 day
+stopifnot(all(diff(trafficRawData$date) == 1))
+nrow(trafficRawData)
+
+# Missing days by year (brief says 15 / 4 / 6)
+missingDates = trafficRawData$date[is.na(trafficRawData$traffic_volume)]
+table(year(missingDates))
+missingDates
+```
+
+## Weather
+```{r}
+# Row 1 of the sheet is a code key (T = trace, M = missing), row 2 is the header
+weatherRawData = read_excel("data/raw/weather_msp_2020_2024.xlsx",
+                            skip = 1, col_types = "text")
 colnames(weatherRawData) = c("date","maxTemp","minTemp",
                               "precipitation","snowfall","snowDepth")
-usHolidayCalendar = cal_us_federal()
-trafficFullData = trafficRawData
 
-trafficFullData$dayOfWeek = factor(
-  wday(trafficFullData$date),levels = 1:7,
-  labels = c("Sun","Mon","Tue","Wed","Thu","Fri","Sat"),ordered = FALSE)
-trafficFullData$monthOfYear = factor(
-  month(trafficFullData$date), levels = 1:12, ordered = FALSE)
-trafficFullData$isFederalHoliday = as.integer(
-  alma_in(trafficFullData$date, usHolidayCalendar))
-trafficFullData$isChristmasEve = as.integer(
-  month(trafficFullData$date) == 12 & day(trafficFullData$date) == 24)
-trafficFullData$isNewYearsEve = as.integer(
-  month(trafficFullData$date) == 12 & day(trafficFullData$date) == 31)
+traceToZero = function(x) {
+  as.numeric(ifelse(x == "T", "0", ifelse(x == "M", NA, x)))
+}
+
+weatherData = weatherRawData
+weatherData$date = as.Date(as.numeric(weatherData$date), origin = "1899-12-30")
+weatherCols = c("maxTemp","minTemp","precipitation","snowfall","snowDepth")
+for (v in weatherCols) {
+  weatherData[[v]] = traceToZero(weatherData[[v]])
+}
+weatherData = as.data.frame(weatherData)
+
+stopifnot(all(diff(weatherData$date) == 1), !anyNA(weatherData))
+range(weatherData$date)
+
+# Derived weather predictors:
+#   snowLag1 = yesterday's snowfall (roads still being cleared / rebound day)
+#   coldDay  = 1 if the low is -10F or colder (Dec 2022 deep freeze)
+weatherData$snowLag1 = c(NA, head(weatherData$snowfall, -1))
+weatherData$coldDay = as.integer(weatherData$minTemp <= -10)
+```
+
+## Calendar and holiday predictors
+```{r}
+# Observed-date rule: Saturday holiday -> Friday, Sunday holiday -> Monday
+weekendDays = weekly() %>% recur_on_weekends()
+observeHoliday = function(holiday) {
+  hol_observe(holiday, adjust_on = weekendDays, adjustment = adj_nearest)
+}
+# 1 if the date is the actual holiday OR its observed weekday
+onHoliday = function(dates, holiday) {
+  as.integer(alma_in(dates, holiday) | alma_in(dates, observeHoliday(holiday)))
+}
+
+# Holidays used in the models
+holidayCols = c("isNewYears","isMlk","isPresidents","isMemorial","isJuneteenth",
+                "isJuly4","isDayAfterJuly4","isLabor","isThanksgiving","isThanksgivingFri",
+                "isChristmasEve","isChristmas","isChristmasWeek","isNewYearsEve")
+
+# Built as a function of dates so 2025 gets the exact same predictors
+makeCalendar = function(dates) {
+  calendar = data.frame(date = dates)
+  calendar$year = year(dates)
+  calendar$dayOfWeek = factor(wday(dates, week_start = 1), levels = 1:7,
+    labels = c("Mon","Tue","Wed","Thu","Fri","Sat","Sun"), ordered = FALSE)
+  calendar$monthOfYear = factor(month(dates), levels = 1:12, ordered = FALSE)
+  calendar$dayOfYear = yday(dates)
+  calendar$timeIndex = as.numeric(dates - as.Date("2022-01-01")) + 1
+
+  monthDay = format(dates, "%m-%d")
+  thanksgiving = alma_in(dates, hol_us_thanksgiving())
+  christmasObserved = alma_in(dates, observeHoliday(hol_christmas()))
+
+  calendar$isNewYears = onHoliday(dates, hol_new_years_day())
+  calendar$isMlk = as.integer(alma_in(dates, hol_us_martin_luther_king_junior_day()))
+  calendar$isPresidents = as.integer(alma_in(dates, hol_us_presidents_day()))
+  calendar$isMemorial = as.integer(alma_in(dates, hol_us_memorial_day()))
+  calendar$isJuneteenth = onHoliday(dates, hol_us_juneteenth())
+  calendar$isJuly4 = onHoliday(dates, hol_us_independence_day())
+  calendar$isDayAfterJuly4 = as.integer(monthDay == "07-05")
+  calendar$isLabor = as.integer(alma_in(dates, hol_us_labor_day()))
+  calendar$isThanksgiving = as.integer(thanksgiving)
+  calendar$isThanksgivingFri = as.integer(dplyr::lag(thanksgiving, default = FALSE))
+  calendar$isChristmasEve = as.integer(monthDay == "12-24")
+  calendar$isChristmas = onHoliday(dates, hol_christmas())
+  # Dec 26-30, not counting an observed Christmas Monday
+  calendar$isChristmasWeek = as.integer(monthDay >= "12-26" & monthDay <= "12-30" &
+                                          !christmasObserved)
+  calendar$isNewYearsEve = as.integer(monthDay == "12-31")
+
+  # Extra candidate, checked in the EDA only (ratio ~0.98, so not modelled)
+  calendar$isGoodFriday = as.integer(alma_in(dates, hol_good_friday()))
+
+  calendar$anyHoliday = as.integer(rowSums(calendar[, holidayCols]) > 0)
+  calendar
+}
+
+trafficFullData = makeCalendar(trafficRawData$date) %>%
+  left_join(trafficRawData, by = "date") %>%
+  left_join(weatherData, by = "date")
+trafficFullData$logTraffic = log(trafficFullData$traffic_volume)
+
+# Spot checks: Thanksgiving 11-24 / 11-23 / 11-28, Christmas 2022 observed Mon 12-26
+trafficFullData$date[trafficFullData$isThanksgiving == 1]
+trafficFullData$date[trafficFullData$isChristmas == 1]
+
+# NA rows are KEPT in trafficFullData so the weekly cycle stays aligned.
+# Arima() skips missing responses through the Kalman filter, so no imputation.
+# trafficCleanData (NAs dropped) is only for plots and summary tables.
 trafficCleanData = trafficFullData %>%
   filter(!is.na(traffic_volume))
 ```
-# EDA
-```{r}
 
+# EDA
+
+## Series over time
+```{r}
+ggplot(trafficCleanData, aes(date, traffic_volume)) +
+  geom_line(linewidth = 0.3) +
+  geom_smooth(method = "loess", span = 0.15, se = FALSE, colour = "steelblue") +
+  labs(title = "Daily westbound traffic, I-94", x = NULL, y = "Vehicles per day") +
+  theme_minimal()
+```
+
+## Day of week
+```{r}
+nonHolidayData = trafficCleanData %>% filter(anyHoliday == 0)
+
+ggplot(nonHolidayData, aes(dayOfWeek, traffic_volume)) +
+  geom_boxplot() +
+  labs(title = "Traffic by day of week (holidays excluded)", x = NULL,
+       y = "Vehicles per day") +
+  theme_minimal()
+
+dayOfWeekMeans = nonHolidayData %>%
+  group_by(dayOfWeek) %>%
+  summarise(meanTraffic = round(mean(traffic_volume)), sdTraffic = round(sd(traffic_volume)))
+dayOfWeekMeans
+```
+
+## Annual seasonality and year-over-year level
+```{r}
+monthlyMeans = nonHolidayData %>%
+  group_by(year, monthOfYear) %>%
+  summarise(meanTraffic = mean(traffic_volume), .groups = "drop")
+
+ggplot(monthlyMeans, aes(as.integer(monthOfYear), meanTraffic, colour = factor(year))) +
+  geom_line() + geom_point() +
+  scale_x_continuous(breaks = 1:12, labels = month.abb) +
+  labs(title = "Monthly mean traffic by year (holidays excluded)", x = NULL,
+       y = "Vehicles per day", colour = "Year") +
+  theme_minimal()
+
+yearlyMeans = trafficCleanData %>%
+  group_by(year) %>%
+  summarise(meanTraffic = round(mean(traffic_volume)), nDays = n())
+yearlyMeans$pctGrowth = round(100 * (yearlyMeans$meanTraffic / lag(yearlyMeans$meanTraffic) - 1), 1)
+yearlyMeans
+```
+
+## Holiday effects
+```{r}
+# Ratio of holiday traffic to the median of the same weekday within 3 weeks
+# (non-holiday days only). A ratio of 1 means no effect.
+holidayRatio = function(colName) {
+  holidayRows = which(trafficFullData[[colName]] == 1)
+  ratios = sapply(holidayRows, function(i) {
+    sameWeekday = trafficFullData$dayOfWeek == trafficFullData$dayOfWeek[i] &
+      abs(trafficFullData$date - trafficFullData$date[i]) <= 21 &
+      trafficFullData$anyHoliday == 0
+    trafficFullData$traffic_volume[i] /
+      median(trafficFullData$traffic_volume[sameWeekday], na.rm = TRUE)
+  })
+  data.frame(holiday = colName, nDays = sum(!is.na(ratios)),
+             meanRatio = round(mean(ratios, na.rm = TRUE), 3),
+             minRatio = round(min(ratios, na.rm = TRUE), 3),
+             maxRatio = round(max(ratios, na.rm = TRUE), 3))
+}
+
+holidayRatios = do.call(rbind, lapply(c(holidayCols, "isGoodFriday"), holidayRatio))
+holidayRatios[order(holidayRatios$meanRatio), ]
+```
+
+## Weather relationships (after removing calendar effects)
+```{r}
+# Calendar-only regression on log traffic; NA rows kept so residuals line up by date
+calendarFormula = as.formula(paste("logTraffic ~ dayOfWeek + monthOfYear + factor(year) +",
+                                   paste(holidayCols, collapse = " + ")))
+calendarModel = lm(calendarFormula, data = trafficFullData, na.action = na.exclude)
+summary(calendarModel)$r.squared
+
+trafficFullData$calendarResid = residuals(calendarModel)
+
+ggplot(trafficFullData, aes(snowfall, calendarResid)) +
+  geom_point(alpha = 0.4) +
+  geom_smooth(method = "lm", se = FALSE, colour = "firebrick") +
+  labs(title = "Calendar-model residual vs snowfall", x = "Snowfall (in)",
+       y = "Residual (log scale)") +
+  theme_minimal()
+
+ggplot(trafficFullData, aes(minTemp, calendarResid)) +
+  geom_point(alpha = 0.4) +
+  geom_smooth(method = "loess", se = FALSE, colour = "firebrick") +
+  labs(title = "Calendar-model residual vs minimum temperature", x = "Min temp (F)",
+       y = "Residual (log scale)") +
+  theme_minimal()
+
+# Rough weather effects on the residual: snow today, snow yesterday, extreme cold
+snowModel = lm(calendarResid ~ snowfall + snowLag1 + coldDay, data = trafficFullData)
+summary(snowModel)$coefficients
+round(100 * (exp(coef(snowModel)["snowfall"]) - 1), 2)
+
+# Largest unexplained drops and the weather on those days
+trafficFullData %>%
+  filter(!is.na(calendarResid)) %>%
+  arrange(calendarResid) %>%
+  select(date, dayOfWeek, traffic_volume, calendarResid, snowfall, minTemp) %>%
+  head(12)
+```
+
+## Autocorrelation
+```{r}
+# na.pass keeps every residual; the default would stop at the first NA
+Acf(trafficFullData$calendarResid, lag.max = 60, na.action = na.pass,
+    main = "ACF of calendar-model residuals")
+Pacf(trafficFullData$calendarResid, lag.max = 60, na.action = na.pass,
+     main = "PACF of calendar-model residuals")
 ```
 
 # Model
+
+## Predictor matrix
 ```{r}
-trafficTrainDf = trafficCleanData %>% filter(date <= as.Date("2023-12-31"))
-trafficTestDf = trafficCleanData %>% filter(date >= as.Date("2024-01-01"))
-trafficTsTrain = ts(trafficTrainDf$traffic_volume, frequency = 7)
-trafficTsTest = ts(trafficTestDf$traffic_volume, frequency = 7, 
-                   start = end(trafficTsTrain) + c(0, 1))
-
-trafficTrainXreg = cbind(
-  model.matrix(~ dayOfWeek, trafficTrainDf)[, -1],
-  model.matrix(~ monthOfYear, trafficTrainDf)[, -1],
-  isFederalHoliday = trafficTrainDf$isFederalHoliday,
-  isChristmasEve = trafficTrainDf$isChristmasEve,
-  isNewYearsEve = trafficTrainDf$isNewYearsEve)
-trafficTestXreg = cbind(
-  model.matrix(~ dayOfWeek, trafficTestDf)[, -1],
-  model.matrix(~ monthOfYear, trafficTestDf)[, -1],
-  isFederalHoliday = trafficTestDf$isFederalHoliday,
-  isChristmasEve = trafficTestDf$isChristmasEve,
-  isNewYearsEve = trafficTestDf$isNewYearsEve)
-
-trafficPureArimaModel = auto.arima(
-  trafficTsTrain,seasonal = FALSE, stepwise = TRUE, approximation = FALSE)
-trafficPureArimaForecast = forecast(trafficPureArimaModel,h = nrow(trafficTestDf))
-pureArimaAccuracy = accuracy(trafficPureArimaForecast$mean, trafficTsTest)
-
-trafficSeasonalArimaModel = auto.arima(
-  trafficTsTrain, seasonal = TRUE, stepwise = TRUE, approximation = FALSE)
-trafficSeasonalArimaForecast = forecast(trafficSeasonalArimaModel, h = nrow(trafficTestDf))
-seasonalArimaAccuracy = accuracy(trafficSeasonalArimaForecast$mean, trafficTsTest)
-
-trafficIndependentErrorsModel = Arima(
-  trafficTsTrain, order = c(0, 0, 0), xreg  = trafficTrainXreg)
-trafficIndependentErrorsForecast = forecast(trafficIndependentErrorsModel, xreg = trafficTestXreg)
-independentErrorsAccuracy = accuracy(trafficIndependentErrorsForecast$mean,trafficTsTest)
-
-if (!exists("trafficArimaErrorsModel")) {
-  trafficArimaErrorsModel = auto.arima(
-    trafficTsTrain, xreg = trafficTrainXreg, seasonal = FALSE, stepwise = TRUE,
-    approximation = FALSE)
+# Annual seasonality as Fourier pairs (period 365.25 days), using the same
+# timeIndex in training and in 2025, so the terms continue smoothly
+fourierTerms = function(timeIndex, K, period = 365.25) {
+  termMatrix = NULL
+  for (k in 1:K) {
+    termMatrix = cbind(termMatrix,
+                       sin(2 * pi * k * timeIndex / period),
+                       cos(2 * pi * k * timeIndex / period))
+  }
+  colnames(termMatrix) = paste0(rep(c("sin", "cos"), K), rep(1:K, each = 2))
+  termMatrix
 }
-trafficArimaErrorsForecast = forecast(trafficArimaErrorsModel, xreg = trafficTestXreg)
-arimaErrorsAccuracy = accuracy(trafficArimaErrorsForecast$mean, trafficTsTest)
 
+modelWeatherCols = c("snowfall", "snowLag1", "coldDay")
 
-
-comparisonTable = data.frame(
-  Model = c("Regression, Independent Errors","Regression, ARIMA Errors",
-            "Pure ARIMA","Seasonal ARIMA"),
-  RMSE = c(independentErrorsAccuracy[, "RMSE"],arimaErrorsAccuracy[, "RMSE"],
-           pureArimaAccuracy[, "RMSE"], seasonalArimaAccuracy[, "RMSE"]),
-  MAPE = c(independentErrorsAccuracy[, "MAPE"], arimaErrorsAccuracy[, "MAPE"],
-           pureArimaAccuracy[, "MAPE"], seasonalArimaAccuracy[, "MAPE"]))
+makeXreg = function(df, K, includeTrend = FALSE, weatherDf = NULL) {
+  xreg = cbind(model.matrix(~ dayOfWeek, df)[, -1, drop = FALSE],  # Tue..Sun vs Mon
+               fourierTerms(df$timeIndex, K),
+               as.matrix(df[, holidayCols]))
+  if (includeTrend) {
+    xreg = cbind(xreg, trendYears = df$timeIndex / 365.25)
+  }
+  if (!is.null(weatherDf)) {
+    xreg = cbind(xreg, as.matrix(weatherDf[, modelWeatherCols]))
+  }
+  xreg
+}
 ```
 
+## Future weather: day-of-year climatology
+```{r}
+# Weather after the forecast origin is unknown, so forecast it with the average
+# for that time of year, using only weather observed on or before the origin
+# (+/- 15 day window to smooth out the few years available)
+weatherClimatology = function(originDate, windowDays = 15) {
+  pastWeather = weatherData[weatherData$date <= originDate, ]
+  pastDayOfYear = yday(pastWeather$date)
+  climatology = data.frame(dayOfYear = 1:366)
+  for (v in modelWeatherCols) {
+    climatology[[v]] = sapply(1:366, function(d) {
+      distance = abs(pastDayOfYear - d)
+      distance = pmin(distance, 366 - distance)
+      mean(pastWeather[[v]][distance <= windowDays], na.rm = TRUE)
+    })
+  }
+  climatology
+}
+```
+
+## Choosing K (number of Fourier pairs)
+```{r, cache = TRUE}
+# AICc on the full training data, using the weather + seasonal-error structure
+# (d = 1, D = 0 for every K so the AICc values are comparable).
+# Seasonal fits are slow, so only even K are tried.
+yFull = ts(trafficFullData$logTraffic, frequency = 7)
+kValues = c(4, 6, 8, 10, 12)
+kAicc = sapply(kValues, function(K) {
+  fit = auto.arima(yFull, xreg = makeXreg(trafficFullData, K, weatherDf = trafficFullData),
+                   d = 1, D = 0, seasonal = TRUE, allowdrift = FALSE,
+                   stepwise = TRUE, approximation = FALSE)
+  fit$aicc
+})
+data.frame(K = kValues, AICc = round(kAicc, 1))
+# Smallest K within 2 AICc of the minimum (simpler model when the fit is a tie)
+bestK = min(kValues[kAicc <= min(kAicc) + 2])
+bestK
+```
+
+## Candidate models
+```{r}
+# All models are fit on log(traffic) and back-transformed with exp(), which
+# gives a median forecast (generally better for MAPE than the mean)
+modelLabels = c(
+  regIndependent = "Regression, independent errors (trend)",
+  armaTrend      = "Regression + ARMA errors (trend, d = 0)",
+  arimaNoTrend   = "Regression + ARIMA errors (no trend, d = 1)",
+  arimaWeather   = "Regression + seasonal ARIMA errors (d = 1) + weather")
+
+fitCandidate = function(modelCode, trainDf, testDf, K, originDate) {
+  yTrain = ts(trainDf$logTraffic, frequency = 7)
+  testWeather = NULL
+  if (modelCode == "arimaWeather") {
+    climatology = weatherClimatology(originDate)
+    testWeather = climatology[match(testDf$dayOfYear, climatology$dayOfYear), ]
+  }
+  includeTrend = modelCode %in% c("regIndependent", "armaTrend")
+  xTrain = makeXreg(trainDf, K, includeTrend,
+                    if (modelCode == "arimaWeather") trainDf else NULL)
+  xTest = makeXreg(testDf, K, includeTrend, testWeather)
+
+  if (modelCode == "regIndependent") {
+    fit = Arima(yTrain, order = c(0, 0, 0), xreg = xTrain)
+  } else if (modelCode == "armaTrend") {
+    fit = auto.arima(yTrain, xreg = xTrain, d = 0, seasonal = FALSE,
+                     stepwise = TRUE, approximation = FALSE)
+  } else if (modelCode == "arimaNoTrend") {
+    fit = auto.arima(yTrain, xreg = xTrain, d = 1, seasonal = FALSE, allowdrift = FALSE,
+                     stepwise = TRUE, approximation = FALSE)
+  } else {
+    # Weather explains the storm shocks; seasonal AR/MA at lag 7 picks up the
+    # remaining weekly correlation (needed to pass Ljung-Box)
+    fit = auto.arima(yTrain, xreg = xTrain, d = 1, D = 0, seasonal = TRUE,
+                     allowdrift = FALSE, stepwise = TRUE, approximation = FALSE)
+  }
+  fc = forecast(fit, xreg = xTest, level = 95)
+  list(fit = fit,
+       forecast = exp(as.numeric(fc$mean)),
+       lower = exp(as.numeric(fc$lower)),
+       upper = exp(as.numeric(fc$upper)))
+}
+```
+
+## Seasonal naive benchmark
+```{r}
+# Same weekday one year back (364 days). For horizons past 364 days, go back
+# 728 days so the value is always on or before the origin. If that day is
+# missing, step back another week (up to 3 tries).
+seasonalNaive = function(testDates, originDate) {
+  sapply(seq_along(testDates), function(i) {
+    h = as.numeric(testDates[i] - originDate)
+    lagDays = 364 * ceiling(h / 364)
+    value = NA
+    for (extraWeeks in 0:3) {
+      lookupDate = testDates[i] - lagDays - 7 * extraWeeks
+      value = trafficFullData$traffic_volume[trafficFullData$date == lookupDate]
+      if (length(value) == 1 && !is.na(value)) break
+    }
+    value
+  })
+}
+
+accuracyMetrics = function(actual, predicted) {
+  ok = !is.na(actual)
+  c(RMSE = sqrt(mean((actual[ok] - predicted[ok])^2)),
+    MAPE = 100 * mean(abs((actual[ok] - predicted[ok]) / actual[ok])))
+}
+```
+
+# Validation
+
+## Rolling-origin backtest
+```{r, cache = TRUE}
+# Each origin: fit on data up to the origin, forecast up to 365 days ahead,
+# score only the observed days (2024-12-31 is the last date we have)
+backtestOrigins = as.Date(c("2023-06-30", "2023-09-30", "2023-12-31",
+                            "2024-03-31", "2024-06-30"))
+
+backtestResults = NULL
+holdout2024 = NULL
+for (o in seq_along(backtestOrigins)) {
+  originDate = backtestOrigins[o]
+  trainDf = trafficFullData[trafficFullData$date <= originDate, ]
+  testDf = trafficFullData[trafficFullData$date > originDate &
+                             trafficFullData$date <= originDate + 365, ]
+
+  naiveForecast = seasonalNaive(testDf$date, originDate)
+  backtestResults = rbind(backtestResults, data.frame(
+    origin = originDate, model = "Seasonal naive (lag 364)",
+    nDays = sum(!is.na(testDf$traffic_volume)),
+    t(accuracyMetrics(testDf$traffic_volume, naiveForecast))))
+
+  for (modelCode in names(modelLabels)) {
+    candidate = fitCandidate(modelCode, trainDf, testDf, bestK, originDate)
+    backtestResults = rbind(backtestResults, data.frame(
+      origin = originDate, model = modelLabels[[modelCode]],
+      nDays = sum(!is.na(testDf$traffic_volume)),
+      t(accuracyMetrics(testDf$traffic_volume, candidate$forecast))))
+
+    # Keep the full-year 2024 holdout for plotting
+    if (originDate == as.Date("2023-12-31")) {
+      holdout2024 = rbind(holdout2024, data.frame(
+        date = testDf$date, actual = testDf$traffic_volume, model = modelCode,
+        forecast = candidate$forecast, lower = candidate$lower, upper = candidate$upper,
+        naive = naiveForecast))
+    }
+  }
+}
+rownames(backtestResults) = NULL
+```
+
+```{r}
+# Accuracy at each origin
+backtestResults %>%
+  mutate(RMSE = round(RMSE), MAPE = round(MAPE, 2)) %>%
+  arrange(origin, MAPE)
+
+# Averaged over origins (MAPE is the primary measure)
+backtestSummary = backtestResults %>%
+  group_by(model) %>%
+  summarise(meanRMSE = round(mean(RMSE)), meanMAPE = round(mean(MAPE), 2),
+            sdMAPE = round(sd(MAPE), 2), worstMAPE = round(max(MAPE), 2)) %>%
+  arrange(meanMAPE)
+backtestSummary
+
+ggplot(backtestResults, aes(origin, MAPE, colour = model)) +
+  geom_line() + geom_point() +
+  labs(title = "Backtest MAPE by forecast origin", x = "Forecast origin",
+       y = "MAPE (%)", colour = NULL) +
+  theme_minimal() + theme(legend.position = "bottom", legend.direction = "vertical")
+```
+
+## 2024 holdout plot (origin 2023-12-31)
+```{r, fig.height = 5}
+ggplot(holdout2024, aes(date)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "steelblue", alpha = 0.15) +
+  geom_line(aes(y = actual), colour = "black", linewidth = 0.3) +
+  geom_line(aes(y = naive), colour = "darkorange", linewidth = 0.3, alpha = 0.7) +
+  geom_line(aes(y = forecast), colour = "steelblue", linewidth = 0.4) +
+  facet_wrap(~ model, ncol = 2, labeller = as_labeller(modelLabels)) +
+  labs(title = "Forecasting 2024 from 2023-12-31",
+       subtitle = "Black = actual, orange = seasonal naive, blue = model with 95% interval",
+       x = NULL, y = "Vehicles per day") +
+  theme_minimal()
+```
+
+## Selected model: fit on 2022-2024 and diagnostics
+```{r}
+bestModelLabel = backtestSummary$model[backtestSummary$model != "Seasonal naive (lag 364)"][1]
+bestModelCode = names(modelLabels)[modelLabels == bestModelLabel]
+bestModelLabel
+
+finalOrigin = as.Date("2024-12-31")
+calendar2025 = makeCalendar(seq(as.Date("2025-01-01"), as.Date("2025-12-31"), by = "day"))
+stopifnot(nrow(calendar2025) == 365)
+finalCandidate = fitCandidate(bestModelCode, trafficFullData,
+                              calendar2025, bestK, finalOrigin)
+finalModel = finalCandidate$fit
+finalModel
+
+# Coefficients as % change in traffic, since the response is log(traffic)
+coefTable = data.frame(estimate = coef(finalModel),
+                       se = sqrt(diag(finalModel$var.coef)))
+coefTable$pctEffect = round(100 * (exp(coefTable$estimate) - 1), 2)
+coefTable$z = round(coefTable$estimate / coefTable$se, 2)
+# (Fourier and ARMA terms left out: their % effects aren't meaningful alone)
+coefTable[!grepl("^sin|^cos|^s?ar[0-9]|^s?ma[0-9]", rownames(coefTable)), ]
+```
+
+```{r, fig.height = 6}
+# checkresiduals() silently keeps only the longest NA-free stretch, so the
+# Ljung-Box test and ACF are done by hand on all residuals
+finalResid = residuals(finalModel)
+arimaParams = sum(finalModel$arma[1:4])   # p + q + P + Q
+Box.test(as.numeric(finalResid), lag = 28, type = "Ljung-Box", fitdf = arimaParams)
+sum(!is.na(finalResid))
+
+par(mfrow = c(2, 2))
+plot(trafficFullData$date, as.numeric(finalResid), type = "l",
+     xlab = NULL, ylab = "Residual (log)", main = "Residuals over time")
+abline(h = 0, lty = 2)
+Acf(finalResid, lag.max = 28, na.action = na.pass, main = "ACF of residuals")
+hist(finalResid, breaks = 60, main = "Histogram of residuals", xlab = "Residual")
+qqnorm(as.numeric(finalResid)); qqline(as.numeric(finalResid))
+par(mfrow = c(1, 1))
+```
+
+# Forecast 2025
+
+## Point forecasts and prediction intervals
+```{r}
+# finalCandidate was fit on all of 2022-2024 and forecast over calendar2025
+# (origin 2024-12-31). Weather in 2025 comes from the 2020-2024 day-of-year
+# climatology inside fitCandidate(), never from observed 2025 weather.
+forecast2025 = data.frame(date = calendar2025$date,
+                          dayOfWeek = calendar2025$dayOfWeek,
+                          forecast = finalCandidate$forecast,
+                          lower95 = finalCandidate$lower,
+                          upper95 = finalCandidate$upper)
+
+# Submission checks: 365 rows, every 2025 date once, in order, no NAs
+stopifnot(nrow(forecast2025) == 365,
+          all(forecast2025$date == seq(as.Date("2025-01-01"), as.Date("2025-12-31"), by = "day")),
+          !anyNA(forecast2025$forecast),
+          all(forecast2025$forecast > 0))
+head(forecast2025, 10)
+```
+
+## Forecast plot
+```{r, fig.height = 5}
+recentActual = trafficFullData %>% filter(date >= as.Date("2024-07-01"))
+
+ggplot() +
+  geom_ribbon(data = forecast2025, aes(date, ymin = lower95, ymax = upper95),
+              fill = "steelblue", alpha = 0.2) +
+  geom_line(data = recentActual, aes(date, traffic_volume), colour = "black", linewidth = 0.3) +
+  geom_line(data = forecast2025, aes(date, forecast), colour = "steelblue", linewidth = 0.4) +
+  geom_vline(xintercept = finalOrigin, linetype = 2) +
+  labs(title = "2025 daily westbound traffic forecast",
+       subtitle = "Black = observed (Jul-Dec 2024), blue = forecast with 95% prediction interval",
+       x = NULL, y = "Vehicles per day") +
+  theme_minimal()
+```
+
+## Forecast summaries
+```{r}
+# Forecast vs 2024 by month
+monthly2025 = forecast2025 %>%
+  group_by(month = month(date, label = TRUE)) %>%
+  summarise(forecast2025 = round(mean(forecast)))
+monthly2024 = trafficCleanData %>%
+  filter(year == 2024) %>%
+  group_by(month = month(date, label = TRUE)) %>%
+  summarise(actual2024 = round(mean(traffic_volume)))
+monthlyCompare = left_join(monthly2025, monthly2024, by = "month")
+monthlyCompare$pctChange = round(100 * (monthlyCompare$forecast2025 / monthlyCompare$actual2024 - 1), 1)
+monthlyCompare
+
+# Annual level
+c(mean2024 = round(mean(trafficCleanData$traffic_volume[trafficCleanData$year == 2024])),
+  mean2025 = round(mean(forecast2025$forecast)))
+
+# Interval width grows with horizon (d = 1 errors); width as % of forecast
+forecast2025$pctWidth = round(100 * (forecast2025$upper95 - forecast2025$lower95) /
+                                forecast2025$forecast, 1)
+forecast2025[c(1, 7, 30, 90, 180, 365), c("date", "forecast", "lower95", "upper95", "pctWidth")]
+
+# Lowest forecast days (should be the big holidays)
+head(forecast2025[order(forecast2025$forecast), c("date", "dayOfWeek", "forecast")], 10)
+```
+
+## Write the submission CSV
+```{r}
+# Exactly two columns, date as YYYY-MM-DD, 365 rows in order
+submission = data.frame(date = format(forecast2025$date, "%Y-%m-%d"),
+                        forecast = round(forecast2025$forecast))
+write.csv(submission, "output/forecast_2025.csv", row.names = FALSE, quote = FALSE)
+
+# Read it back and re-check
+checkCsv = read.csv("output/forecast_2025.csv")
+stopifnot(identical(names(checkCsv), c("date", "forecast")),
+          nrow(checkCsv) == 365, !anyDuplicated(checkCsv$date),
+          !anyNA(checkCsv$forecast))
+head(checkCsv)
+```
