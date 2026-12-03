@@ -7,7 +7,7 @@ STAT 411 project. We're forecasting daily westbound I-94 traffic between Saint P
 ## Files
 
 ```
-STAT411-01 Project.Rmd     the main thing, knit this
+STAT411-01 Project.Rmd     the main thing, knit this - it takes like 10-40 minutes for the first run until it caches, then its fast.
 output/forecast_2025.csv   what we submit (date, forecast, 365 rows), the Rmd writes it
 data/raw/                  traffic csv and the MSP weather xlsx
 R/                         old preliminary scripts, the Rmd replaces these
@@ -17,14 +17,14 @@ data/processed/, figures/, output/eda_*, output/validation_accuracy.csv
 
 ## Running it
 
-Open the repo folder in RStudio so the working directory is right. You need lubridate, almanac, forecast, readxl, dplyr and ggplot2. Then knit the Rmd.
+Open the repo folder in whatever correct working directory. Reqiured packages: lubridate, almanac, forecast, readxl, dplyr and ggplot2. Then knit the Rmd.
 
 The first knit takes a while, somewhere around 10-40 min. The K search and the backtest fit a lot of seasonal ARIMA models. Those chunks are cached so after that it's fast, but the cache resets any time the Rmd is edited, so a full rerun happens after every change. The cache folder is in .gitignore.
 
-## What changed from your Rmd, Charlie
+## What changed from last rmd
 
-- **We don't drop the NA days anymore.** If you drop rows and then do `ts(..., frequency = 7)`, the week gets shifted one day after every gap. With 25 gaps a lot of Mondays were getting treated like Sundays. Now `trafficFullData` keeps every day and `Arima()` just skips the NAs, so there's no imputing and nothing from the validation period leaks in. `trafficCleanData` is still there, but only for plots and tables.
-- **We model log(traffic)** and use exp() to get back to vehicle counts. That gives a median forecast, which is better for MAPE.
+- **We don't drop the NA days** If you drop rows and then do `ts(..., frequency = 7)`, the week gets shifted one day after every gap. With 25 gaps a lot of Mondays were getting treated like Sundays. Now `trafficFullData` keeps every day and `Arima()` just skips the NAs, so there's no imputing and nothing from the validation period leaks in. `trafficCleanData` is still there, but only for plots and tables.
+- **log(traffic)** and use exp() to get back to vehicle counts. That gives a median forecast, which is better for MAPE.
 - **Month dummies got swapped for Fourier terms** (sin/cos pairs over 365.25 days, K = 8). The yearly curve is smooth and it just keeps going into 2025.
 - **The one federal holiday flag is now 14 separate holidays**, using observed dates (Sat goes to Fri, Sun goes to Mon). The effects are really different from each other. MLK is about -9% and Thanksgiving is about -41%.
 - **`makeCalendar(dates)`** makes all the calendar and holiday columns, so 2025 gets the same columns as the training data.
